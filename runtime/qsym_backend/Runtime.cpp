@@ -34,6 +34,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <stdexcept>
 #include <unordered_set>
 #include <variant>
 
@@ -50,6 +51,10 @@
 // C
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 // QSYM
 #include <afl_trace_map.h>
@@ -66,6 +71,12 @@
 #include <LibcWrappers.h>
 #include <Shadow.h>
 
+#if HAVE_FILESYSTEM
+namespace fs = std::filesystem;
+#else
+namespace fs = std::experimental::filesystem;
+#endif
+
 namespace qsym {
 
 ExprBuilder *g_expr_builder;
@@ -79,6 +90,36 @@ namespace {
 
 /// Indicate whether the runtime has been initialized.
 std::atomic_flag g_initialized = ATOMIC_FLAG_INIT;
+
+// Coverage probes run the instrumented binary with symbolic input disabled.
+constexpr size_t kEdgeMapSize = 65536;
+uint8_t *g_edge_map;
+
+void initializeEdgeMap(const char *path) {
+  const int file = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (file < 0)
+    throw std::runtime_error{"Can't create edge coverage map"};
+  void *map = MAP_FAILED;
+  if (ftruncate(file, kEdgeMapSize) == 0)
+    map = mmap(nullptr, kEdgeMapSize, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+  close(file);
+  if (map == MAP_FAILED) {
+    std::remove(path);
+    throw std::runtime_error{"Can't map edge coverage file"};
+  }
+  g_edge_map = static_cast<uint8_t *>(map);
+}
+
+void recordEdge(uintptr_t site) {
+  static thread_local uintptr_t previous = 0;
+  const uintptr_t edge[] = {previous, site};
+  previous = site;
+  const auto hash = XXH32(edge, sizeof(edge), 0);
+  auto *entry = g_edge_map + hash % kEdgeMapSize;
+  const auto bit = static_cast<uint8_t>(1u << ((hash / kEdgeMapSize) % 8));
+  if ((__atomic_load_n(entry, __ATOMIC_RELAXED) & bit) == 0)
+    __atomic_fetch_or(entry, bit, __ATOMIC_RELAXED);
+}
 
 /// A mapping of all expressions that we have ever received from QSYM to the
 /// corresponding shared pointers on the heap.
@@ -109,6 +150,18 @@ SymExpr registerExpression(const qsym::ExprRef &expr) {
 /// writing the test case to a file in the output directory.
 TestCaseHandler g_test_case_handler = nullptr;
 
+std::string seedInputFile() {
+  if (g_config.depthExploration)
+    return g_config.depthExploration->seedFile;
+  if (g_config.tagOutputDepth) {
+    if (!g_config.depthSeedFile.empty())
+      return g_config.depthSeedFile;
+    if (auto *fileInput = std::get_if<FileInput>(&g_config.input))
+      return fileInput->fileName;
+  }
+  return "/dev/null";
+}
+
 /// A QSYM solver that doesn't require the entire input on initialization.
 class EnhancedQsymSolver : public qsym::Solver {
   // Warning!
@@ -124,8 +177,113 @@ class EnhancedQsymSolver : public qsym::Solver {
 
 public:
   EnhancedQsymSolver()
-      : qsym::Solver("/dev/null", g_config.outputDir, g_config.aflCoverageMap) {
+      : qsym::Solver(seedInputFile(), g_config.outputDir,
+                     g_config.depthExploration ? g_config.depthBitmap
+                                               : g_config.aflCoverageMap,
+                     g_config.depthExploration &&
+                         !g_config.depthBitmap.empty()) {
+    if (g_config.depthExploration && g_config.depthExploration->maxFlipDepth != 0 &&
+        !inputs_.empty())
+      samplingSeed_ = XXH32(inputs_.data(), inputs_.size(), 0);
+
+    unsigned timeoutMs = 0;
+    if (g_config.solverTimeoutMs) {
+      timeoutMs = *g_config.solverTimeoutMs;
+    } else if (g_config.depthExploration) {
+      timeoutMs = 2000;
+    } else if (g_config.tagOutputDepth) {
+      timeoutMs = 3000;
+    }
+    if (timeoutMs > 0) {
+      setTimeout(timeoutMs);
+      queryTimeoutUs_ = static_cast<uint64_t>(timeoutMs) * 1000ULL;
+    }
+
+    if (g_config.solverBudgetMs) {
+      solveBudgetUs_ = *g_config.solverBudgetMs * 1000ULL;
+    } else if (g_config.depthExploration) {
+      solveBudgetUs_ = 30'000'000ULL;
+      maxConsecutiveUnknowns_ = 5;
+    } else if (g_config.tagOutputDepth) {
+      solveBudgetUs_ = 45'000'000ULL;
+      maxConsecutiveUnknowns_ = 6;
+    }
   }
+
+  void recordNativeConstraint(const qsym::ExprRef &expr, bool taken,
+                              bool isDecision, uintptr_t site) {
+    if (expr->isConcrete() || expr->kind() == qsym::Bool || budgetExhausted_)
+      return;
+
+    if (isDecision) {
+      ++depth_;
+      activeOutputDepth_ = depth_;
+    } else {
+      activeOutputDepth_ = 0;
+    }
+    const uint64_t prevSolveTime = solving_time_;
+    const INT32 prevGenerated = num_generated_;
+    addJcc(expr, taken, site);
+    activeOutputDepth_ = 0;
+    if (num_generated_ > prevGenerated) {
+      consecutiveUnknowns_ = 0;
+    } else if (queryTimeoutUs_ > 0 &&
+               solving_time_ - prevSolveTime >= (queryTimeoutUs_ * 9) / 10) {
+      ++consecutiveUnknowns_;
+    }
+    checkBudget();
+  }
+
+  void recordConstraint(const qsym::ExprRef &expr, bool taken,
+                        bool isDecision, uintptr_t site) {
+    if (expr->isConcrete() || expr->kind() == qsym::Bool)
+      return;
+
+    const auto &bounds = *g_config.depthExploration;
+    if (isDecision) {
+      ++depth_;
+      if (decisionTrace_) {
+        // Fixed-width fields are also readable by a 64-bit helper for a
+        // 32-bit target. Site IDs from the compiler are IR constants.
+        const uint64_t event[] = {contextSite_, site, uint64_t(taken)};
+        if (std::fwrite(event, sizeof(event), 1, decisionTrace_) != 1)
+          throw std::runtime_error{"Cannot write symbolic decision trace"};
+      }
+    }
+    // (0, 0] requests only observations and needs no path constraints.
+    if (bounds.maxFlipDepth == 0 || budgetExhausted_)
+      return;
+
+    if (isDecision && shouldFlip(site, taken, bounds)) {
+      // Exact connected-component slicing via dep_forest_ + RangeSet: keeps
+      // all prefix constraints (including concretizations) that transitively
+      // share input bytes with expr, while bytes outside the component keep
+      // their original seed values and satisfy all disjoint prefix constraints.
+      reset();
+      syncConstraints(expr);
+      addToSolver(expr, !taken);
+      const auto res = check();
+      if (res == z3::sat) {
+        saveValues("");
+        consecutiveUnknowns_ = 0;
+      } else if (res == z3::unknown) {
+        ++consecutiveUnknowns_;
+      } else {
+        consecutiveUnknowns_ = 0;
+      }
+      checkBudget();
+    }
+    if (!budgetExhausted_)
+      addConstraint(expr, taken, false);
+  }
+
+  void openDecisionTrace(const char *path) {
+    decisionTrace_ = std::fopen(path, "wb");
+    if (!decisionTrace_)
+      throw std::runtime_error{"Cannot create symbolic decision trace"};
+  }
+
+  void recordContext(uintptr_t site) { contextSite_ = site; }
 
   void pushInputByte(size_t offset, uint8_t value) {
     if (inputs_.size() <= offset)
@@ -135,7 +293,23 @@ public:
   }
 
   void saveValues(const std::string &suffix) override {
-    if (auto handler = g_test_case_handler) {
+    if (g_config.depthExploration) {
+      auto values = getConcreteValues();
+      writeAtomicOutput("depth-" + std::to_string(depth_), values);
+    } else if (g_config.tagOutputDepth) {
+      auto values = getConcreteValues();
+      // Optimistic solves drop prefix constraints and concretizations are not
+      // branch flips, so tag them with depth 0.
+      const uint64_t taggedDepth =
+          (suffix == "optimistic") ? 0 : activeOutputDepth_;
+      char seq[16];
+      std::snprintf(seq, sizeof(seq), "%06d", num_generated_++);
+      std::string name =
+          std::string(seq) + "-depth-" + std::to_string(taggedDepth);
+      if (!suffix.empty())
+        name += "-" + suffix;
+      writeAtomicOutput(name, values);
+    } else if (auto handler = g_test_case_handler) {
       auto values = getConcreteValues();
       // The test-case handler may be instrumented, so let's call it with
       // argument expressions to meet instrumented code's expectations.
@@ -148,6 +322,60 @@ public:
       Solver::saveValues(suffix);
     }
   }
+
+private:
+  void writeAtomicOutput(const std::string &name,
+                         const std::vector<uint8_t> &values) {
+    auto output = fs::path(g_config.outputDir);
+    auto temporary = output / ("." + name);
+    std::ofstream file(temporary, std::ios::binary);
+    file.write(reinterpret_cast<const char *>(values.data()), values.size());
+    file.close();
+    if (!file)
+      throw std::runtime_error{"Can't write depth testcase " +
+                               temporary.string()};
+    fs::rename(temporary, output / name);
+  }
+
+  void checkBudget() {
+    if ((solveBudgetUs_ > 0 && solving_time_ >= solveBudgetUs_) ||
+        (maxConsecutiveUnknowns_ > 0 &&
+         consecutiveUnknowns_ >= maxConsecutiveUnknowns_)) {
+      budgetExhausted_ = true;
+    }
+  }
+
+  bool shouldFlip(uintptr_t site, bool taken, const DepthExploration &bounds) {
+    if (bounds.maxFlipDepth && depth_ > *bounds.maxFlipDepth)
+      return false;
+
+    // Update only local context/hit counts during the prefix so unflipped
+    // prefix branches never mark inverse edges in the shared depth bitmap.
+    if (depth_ <= bounds.minFlipDepth) {
+      trace_.recordVisitedBranch(site, taken);
+      return false;
+    }
+
+    const bool interesting = trace_.isInterestingBranch(site, taken);
+    if (interesting || depth_ - bounds.minFlipDepth == 1)
+      return true;
+
+    // Sample repeated branches at different iterations for different inputs.
+    constexpr unsigned sampleInterval = 32;
+    const uint64_t position[] = {site, contextSite_, depth_, uint64_t(taken)};
+    return XXH32(position, sizeof(position), samplingSeed_) % sampleInterval == 0;
+  }
+
+  uint32_t samplingSeed_ = 0;
+  std::FILE *decisionTrace_ = nullptr;
+  uintptr_t contextSite_ = 0;
+  uint64_t depth_ = 0;
+  uint64_t activeOutputDepth_ = 0;
+  uint64_t queryTimeoutUs_ = 0;
+  uint64_t solveBudgetUs_ = 0;
+  unsigned maxConsecutiveUnknowns_ = 0;
+  unsigned consecutiveUnknowns_ = 0;
+  bool budgetExhausted_ = false;
 };
 
 EnhancedQsymSolver *g_enhanced_solver;
@@ -155,12 +383,6 @@ EnhancedQsymSolver *g_enhanced_solver;
 } // namespace
 
 using namespace qsym;
-
-#if HAVE_FILESYSTEM
-namespace fs = std::filesystem;
-#else
-namespace fs = std::experimental::filesystem;
-#endif
 
 void _sym_initialize(void) {
   if (g_initialized.test_and_set())
@@ -170,6 +392,8 @@ void _sym_initialize(void) {
   initLibcWrappers();
   std::cerr << "This is SymCC running with the QSYM backend" << std::endl;
   if (std::holds_alternative<NoInput>(g_config.input)) {
+    if (const auto *map = std::getenv("SYMCC_EDGE_COVERAGE_FILE"); map && *map)
+      initializeEdgeMap(map);
     std::cerr
         << "Performing fully concrete execution (i.e., without symbolic input)"
         << std::endl;
@@ -190,6 +414,18 @@ void _sym_initialize(void) {
   g_solver = g_enhanced_solver; // for QSYM-internal use
   g_expr_builder = g_config.pruning ? PruneExprBuilder::create()
                                     : SymbolicExprBuilder::create();
+
+  if (g_config.tracksDepth()) {
+    if (g_config.depthExploration) {
+      if (const char *trace = std::getenv("SYMCC_DECISION_TRACE");
+          trace && *trace)
+        g_enhanced_solver->openDecisionTrace(trace);
+    }
+    std::ofstream ready(fs::path(g_config.outputDir) / ".symcc-depth-v6");
+    ready.close();
+    if (!ready)
+      throw std::runtime_error{"Can't publish depth exploration marker"};
+  }
 }
 
 SymExpr _sym_build_integer(uint64_t value, uint8_t bits) {
@@ -315,7 +551,26 @@ void _sym_push_path_constraint(SymExpr constraint, int taken,
   if (constraint == nullptr)
     return;
 
-  g_solver->addJcc(allocatedExpressions.at(constraint), taken != 0, site_id);
+  const auto &expr = allocatedExpressions.at(constraint);
+  if (g_config.depthExploration)
+    g_enhanced_solver->recordConstraint(expr, taken != 0, true, site_id);
+  else if (g_config.tagOutputDepth)
+    g_enhanced_solver->recordNativeConstraint(expr, taken != 0, true, site_id);
+  else
+    g_solver->addJcc(expr, taken != 0, site_id);
+}
+
+void _sym_push_concretization(SymExpr constraint, uintptr_t site_id) {
+  if (constraint == nullptr)
+    return;
+
+  const auto &expr = allocatedExpressions.at(constraint);
+  if (g_config.depthExploration)
+    g_enhanced_solver->recordConstraint(expr, true, false, site_id);
+  else if (g_config.tagOutputDepth)
+    g_enhanced_solver->recordNativeConstraint(expr, true, false, site_id);
+  else
+    g_solver->addJcc(expr, true, site_id);
 }
 
 SymExpr _sym_get_input_byte(size_t offset, uint8_t value) {
@@ -401,15 +656,26 @@ UNSUPPORTED(SymExpr _sym_build_float_to_unsigned_integer(SymExpr, uint8_t))
 //
 
 void _sym_notify_call(uintptr_t site_id) {
-  g_call_stack_manager.visitCall(site_id);
+  if (g_config.depthExploration && g_enhanced_solver)
+    g_enhanced_solver->recordContext(site_id);
+  if (!g_edge_map)
+    g_call_stack_manager.visitCall(site_id);
 }
 
 void _sym_notify_ret(uintptr_t site_id) {
-  g_call_stack_manager.visitRet(site_id);
+  if (g_config.depthExploration && g_enhanced_solver)
+    g_enhanced_solver->recordContext(site_id);
+  if (!g_edge_map)
+    g_call_stack_manager.visitRet(site_id);
 }
 
 void _sym_notify_basic_block(uintptr_t site_id) {
-  g_call_stack_manager.visitBasicBlock(site_id);
+  if (g_config.depthExploration && g_enhanced_solver)
+    g_enhanced_solver->recordContext(site_id);
+  if (g_edge_map)
+    recordEdge(site_id);
+  else
+    g_call_stack_manager.visitBasicBlock(site_id);
 }
 
 //

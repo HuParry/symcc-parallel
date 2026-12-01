@@ -1222,8 +1222,8 @@ void Symbolizer::tryAlternative(IRBuilder<> &IRB, Value *V) {
                        {destExpr, concreteDestExpr});
     /* 创建destExpr==concreteDestExpr的表达式 */
     auto *pushAssertion = IRB.CreateCall(
-        runtime.pushPathConstraint,
-        {destAssertion, IRB.getInt1(true), getTargetPreferredInt(V)});
+        runtime.pushConcretization,
+        {destAssertion, getTargetPreferredInt(V)});
     registerSymbolicComputation(SymbolicComputation(
         concreteDestExpr, pushAssertion, {Input(V, 0, destAssertion)}));
   }

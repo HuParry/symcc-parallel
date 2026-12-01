@@ -17,6 +17,7 @@ class AflTraceMap {
 
 private:
   std::string path_;
+  bool shared_;
   ADDRINT prev_loc_;
   UINT8 *trace_map_;
   UINT8 *virgin_map_;
@@ -24,6 +25,7 @@ private:
   std::set<ADDRINT> visited_;
 
   void allocMap();
+  void mapShared(const std::string &path);
   void setDefault();
   void import(const std::string path);
   void commit();
@@ -31,7 +33,8 @@ private:
   bool isInterestingContext(ADDRINT h, ADDRINT bits);
 
 public:
-  AflTraceMap(const std::string path);
+  AflTraceMap(const std::string path, bool shared = false);
+  void recordVisitedBranch(ADDRINT pc, bool taken);
   bool isInterestingBranch(ADDRINT pc, bool taken);
 };
 } // namespace qsym

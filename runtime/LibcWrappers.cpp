@@ -52,6 +52,15 @@
 
 namespace {
 
+// Wrapper addresses vary with ASLR. Trace records pair these decision IDs
+// with the instrumentation site of the caller.
+enum WrapperDecision : uintptr_t {
+  StrchrMatch = 1,
+  StrchrTerminator,
+  MemcmpEqual,
+  BcmpEqual
+};
+
 /// The file descriptor referring to the symbolic input.
 int inputFileDescriptor = -1;
 
@@ -62,10 +71,10 @@ uint64_t inputOffset = 0;
 template <typename V, typename F>
 void tryAlternative(V value, SymExpr valueExpr, F caller) {
   if (valueExpr) {
-    _sym_push_path_constraint(
+    _sym_push_concretization(
         _sym_build_equal(valueExpr,
                          _sym_build_integer(value, sizeof(value) * 8)),
-        true, reinterpret_cast<uintptr_t>(caller));
+        reinterpret_cast<uintptr_t>(caller));
   }
 }
 
@@ -502,8 +511,10 @@ const char *SYM(strchr)(const char *s, int c) {
   _sym_set_return_expression(nullptr);
 
   auto *cExpr = _sym_get_parameter_expression(1);
-  if (isConcrete(s, result != nullptr ? (result - s) : strlen(s)) &&
-      cExpr == nullptr)
+  const size_t length = result != nullptr ? (result - s) : strlen(s);
+  const bool depthMode = g_config.tracksDepth();
+  const size_t examined = length + depthMode;
+  if (isConcrete(s, examined) && cExpr == nullptr)
     return result;
 
   if (cExpr == nullptr)
@@ -511,16 +522,24 @@ const char *SYM(strchr)(const char *s, int c) {
   else
     cExpr = _sym_build_trunc(cExpr, 8);
 
-  size_t length = result != nullptr ? (result - s) : strlen(s);
-  auto shadow = ReadOnlyShadow(s, length);
+  auto shadow = ReadOnlyShadow(s, examined);
   auto shadowIt = shadow.begin();
-  for (size_t i = 0; i < length; i++) {
-    _sym_push_path_constraint(
-        _sym_build_not_equal(
-            (*shadowIt != nullptr) ? *shadowIt : _sym_build_integer(s[i], 8),
-            cExpr),
-        /*taken*/ 1, reinterpret_cast<uintptr_t>(SYM(strchr)));
-    ++shadowIt;
+  const auto site = reinterpret_cast<uintptr_t>(SYM(strchr));
+  for (size_t i = 0; i < examined; ++i, ++shadowIt) {
+    auto *byte = *shadowIt != nullptr ? *shadowIt : _sym_build_integer(s[i], 8);
+    if (depthMode) {
+      // Record both outcomes so a seed that matches or terminates here still
+      // reaches the same decision depth as the seed that continued past it.
+      const bool matched = result != nullptr && i == length;
+      _sym_push_path_constraint(_sym_build_equal(byte, cExpr), matched,
+                                StrchrMatch);
+      if (!matched)
+        _sym_push_path_constraint(
+            _sym_build_equal(byte, _sym_build_integer(0, 8)), i == length,
+            StrchrTerminator);
+    } else {
+      _sym_push_path_constraint(_sym_build_not_equal(byte, cExpr), true, site);
+    }
   }
 
   return result;
@@ -548,7 +567,9 @@ int SYM(memcmp)(const void *a, const void *b, size_t n) {
   }
 
   _sym_push_path_constraint(allEqual, result == 0,
-                            reinterpret_cast<uintptr_t>(SYM(memcmp)));
+                            g_config.tracksDepth()
+                                ? MemcmpEqual
+                                : reinterpret_cast<uintptr_t>(SYM(memcmp)));
   return result;
 }
 
@@ -585,7 +606,9 @@ int SYM(bcmp)(const void *a, const void *b, size_t n) {
   }
 
   _sym_push_path_constraint(allEqual, result == 0,
-                            reinterpret_cast<uintptr_t>(SYM(bcmp)));
+                            g_config.tracksDepth()
+                                ? BcmpEqual
+                                : reinterpret_cast<uintptr_t>(SYM(bcmp)));
   return result;
 }
 

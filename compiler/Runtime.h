@@ -65,6 +65,7 @@ struct Runtime {
   SymFnT buildAbs{};
   SymFnT buildConcat{};
   SymFnT pushPathConstraint{};
+  SymFnT pushConcretization{};
   SymFnT getParameterExpression{};
   SymFnT setParameterExpression{};
   SymFnT setReturnExpression{};

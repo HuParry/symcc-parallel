@@ -28,9 +28,11 @@ public:
   Solver(
       const std::string input_file,
       const std::string out_dir,
-      const std::string bitmap);
+      const std::string bitmap,
+      bool shared_bitmap = false);
   virtual ~Solver() = default;
 
+  void setTimeout(unsigned timeout_ms);
   void push();
   void reset();
   void pop();

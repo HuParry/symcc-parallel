@@ -16,10 +16,12 @@
 #include "Config.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <variant>
 
 namespace {
@@ -38,6 +40,16 @@ bool checkFlagString(std::string value) {
   throw std::runtime_error(msg.str());
 }
 
+uint64_t parseDepth(const char *value, const char *variable) {
+  const std::string_view text(value);
+  uint64_t depth;
+  const auto end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, depth);
+  if (parsed.ec != std::errc{} || parsed.ptr != end)
+    throw std::runtime_error{std::string("Invalid ") + variable};
+  return depth;
+}
+
 } // namespace
 
 Config g_config;
@@ -48,7 +60,7 @@ void loadConfig() {
     g_config.outputDir = outputDir;
 
   auto *inputFile = getenv("SYMCC_INPUT_FILE");
-  if (inputFile != nullptr)
+  if (inputFile != nullptr && *inputFile != '\0')
     g_config.input = FileInput{inputFile};
 
   auto *memoryInput = getenv("SYMCC_MEMORY_INPUT");
@@ -75,6 +87,65 @@ void loadConfig() {
   auto *aflCoverageMap = getenv("SYMCC_AFL_COVERAGE_MAP");
   if (aflCoverageMap != nullptr)
     g_config.aflCoverageMap = aflCoverageMap;
+
+  auto *depthBitmap = getenv("SYMCC_DEPTH_BITMAP");
+  if (depthBitmap != nullptr)
+    g_config.depthBitmap = depthBitmap;
+
+  auto *solverTimeoutMs = getenv("SYMCC_SOLVER_TIMEOUT_MS");
+  if (solverTimeoutMs != nullptr && *solverTimeoutMs != '\0') {
+    const auto parsed = parseDepth(solverTimeoutMs, "SYMCC_SOLVER_TIMEOUT_MS");
+    if (parsed == 0 || parsed > std::numeric_limits<unsigned>::max())
+      throw std::runtime_error{"Invalid SYMCC_SOLVER_TIMEOUT_MS"};
+    g_config.solverTimeoutMs = static_cast<unsigned>(parsed);
+  }
+
+  auto *solverBudgetMs = getenv("SYMCC_SOLVER_BUDGET_MS");
+  if (solverBudgetMs != nullptr && *solverBudgetMs != '\0')
+    g_config.solverBudgetMs =
+        parseDepth(solverBudgetMs, "SYMCC_SOLVER_BUDGET_MS");
+
+  auto *tagOutputDepth = getenv("SYMCC_TAG_OUTPUT_DEPTH");
+  if (tagOutputDepth != nullptr)
+    g_config.tagOutputDepth = checkFlagString(tagOutputDepth);
+
+  auto *minDepth = getenv("SYMCC_MIN_FLIP_DEPTH");
+  auto *maxDepth = getenv("SYMCC_MAX_FLIP_DEPTH");
+  auto *seedFile = getenv("SYMCC_DEPTH_SEED_FILE");
+  const bool hasMinDepth = minDepth != nullptr && *minDepth != '\0';
+  const bool hasMaxDepth = maxDepth != nullptr && *maxDepth != '\0';
+  const bool hasSeedFile = seedFile != nullptr && *seedFile != '\0';
+  if (hasMinDepth || hasMaxDepth) {
+    if (!hasMinDepth || !hasSeedFile)
+      throw std::runtime_error{
+          "Depth exploration requires SYMCC_MIN_FLIP_DEPTH and "
+          "SYMCC_DEPTH_SEED_FILE"};
+    const auto lower = parseDepth(minDepth, "SYMCC_MIN_FLIP_DEPTH");
+    std::optional<uint64_t> upper;
+    if (hasMaxDepth) {
+      upper = parseDepth(maxDepth, "SYMCC_MAX_FLIP_DEPTH");
+      if (*upper < lower)
+        throw std::runtime_error{"Invalid flip depth interval"};
+    }
+    if (std::holds_alternative<NoInput>(g_config.input) ||
+        std::holds_alternative<MemoryInput>(g_config.input))
+      throw std::runtime_error{"Depth exploration requires file or stdin input"};
+    g_config.depthExploration = DepthExploration{lower, upper, seedFile};
+    g_config.pruning = false;
+    g_config.aflCoverageMap.clear();
+  } else if (g_config.tagOutputDepth) {
+    if (std::holds_alternative<NoInput>(g_config.input) ||
+        std::holds_alternative<MemoryInput>(g_config.input))
+      throw std::runtime_error{
+          "Output depth tagging requires file or stdin input"};
+    if (hasSeedFile)
+      g_config.depthSeedFile = seedFile;
+    g_config.pruning = false;
+  } else if (hasSeedFile) {
+    throw std::runtime_error{
+        "SYMCC_DEPTH_SEED_FILE requires SYMCC_MIN_FLIP_DEPTH or "
+        "SYMCC_TAG_OUTPUT_DEPTH"};
+  }
 
   auto *garbageCollectionThreshold = getenv("SYMCC_GC_THRESHOLD");
   if (garbageCollectionThreshold != nullptr) {

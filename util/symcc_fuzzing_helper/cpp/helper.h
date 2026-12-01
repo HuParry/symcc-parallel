@@ -19,8 +19,10 @@ using Clock = std::chrono::steady_clock;
 
 struct Options {
   fs::path output;
+  std::optional<uint64_t> maxDepth;
   std::string fuzzer, name;
   bool verbose = false;
+  bool pruneNoCoverage = false;
   unsigned jobs = 1;
   std::vector<std::string> command;
 };
@@ -32,10 +34,10 @@ void log(const std::string &level, const std::string &message,
          const std::string &target = "symcc_fuzzing_helper");
 std::optional<Duration> parseSolverTime(const std::string &output);
 
-struct AflMap {
+struct CoverageMap {
   std::array<uint8_t, 65536> data{};
-  static AflMap load(const fs::path &path);
-  bool merge(const AflMap &other);
+  static CoverageMap load(const fs::path &path);
+  bool merge(const CoverageMap &other);
 };
 
 struct TestcaseDir {
@@ -43,13 +45,13 @@ struct TestcaseDir {
   uint64_t nextId = 0;
   explicit TestcaseDir(fs::path directory);
 };
-void copyTestcase(const fs::path &testcase, TestcaseDir &target,
-                  const fs::path &parent);
+fs::path copyTestcase(const fs::path &testcase, TestcaseDir &target,
+                      const fs::path &parent);
 
 enum class Outcome { Success, Hang, Crash };
-struct ShowmapResult {
+struct CoverageResult {
   Outcome outcome;
-  std::optional<AflMap> map;
+  std::optional<CoverageMap> map;
 };
 
 class AflConfig {
@@ -61,10 +63,9 @@ public:
   static AflConfig load(const fs::path &directory);
   const fs::path &queueDirectory() const { return queue_; }
   std::optional<fs::path>
-  bestNewTestcase(const std::unordered_set<fs::path> &seen,
-                  const std::unordered_set<fs::path> &inFlight) const;
-  ShowmapResult runShowmap(const fs::path &bitmap,
-                           const fs::path &testcase) const;
+  bestNewTestcase(const std::unordered_set<fs::path> &seen) const;
+  CoverageResult runShowmap(const fs::path &bitmap,
+                            const fs::path &testcase) const;
 };
 
 struct SymCCResult {
@@ -80,7 +81,8 @@ class SymCC {
 
 public:
   SymCC(const fs::path &directory, const std::vector<std::string> &command);
-  SymCCResult run(const fs::path &input, const fs::path &output) const;
+  SymCCResult run(const fs::path &input, const fs::path &output,
+                  bool tagDepth = false) const;
 };
 
 struct Stats {
@@ -104,28 +106,33 @@ public:
 
 class State {
   // Workers only hold this lock while publishing results, never during exec.
-  std::mutex mutex_;
-  AflMap coverage_;
+  mutable std::mutex mutex_;
+  CoverageMap coverage_, crashCoverage_;
+  std::unordered_set<uint64_t> crashHashes_;
   TestcaseDir queue_, hangs_, crashes_;
   Stats stats_;
+  uint64_t aflRuns_ = 0, depthRuns_ = 0, replays_ = 0, novel_ = 0;
+  uint64_t neutral_ = 0, neutralProductive_ = 0;
+  uint64_t uniqueCrashes_ = 0, duplicateCrashes_ = 0;
   StatsFile statsFile_;
   Clock::time_point lastStats_ = Clock::now();
 
 public:
-  // Only accessed by the coordinator; running inputs are tracked separately.
-  std::unordered_set<fs::path> processed;
   explicit State(const fs::path &directory);
-  void testInput(const fs::path &input, const SymCC &symcc,
-                 const AflConfig &afl);
+  // Returns the published AFL queue entry for new coverage on a normal run.
+  std::optional<fs::path> publish(const CoverageResult &checked,
+                                  const fs::path &candidate,
+                                  const fs::path &source);
+  bool allowNeutralProbe() const;
+  void finishRun(const SymCCResult &result, const fs::path &input,
+                 const fs::path &source, bool depthRun, bool scheduledNeutral,
+                 bool fromNeutral, size_t novelCount);
   void maybeWriteStats(bool force = false);
 };
 
-// One coordinator dispatches distinct inputs to a bounded number of workers.
-// Each worker owns its input file and persistent runtime bitmap.
 class Coordinator {
+  Options options_;
   fs::path directory_;
-  std::vector<std::string> command_;
-  unsigned jobs_;
   AflConfig afl_;
   State state_;
 

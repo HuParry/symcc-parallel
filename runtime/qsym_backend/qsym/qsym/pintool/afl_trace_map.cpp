@@ -1,5 +1,10 @@
 #include "afl_trace_map.h"
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace qsym {
 
 const int kMapSize = 65536;
@@ -40,6 +45,40 @@ void AflTraceMap::allocMap() {
   trace_map_ = (UINT8*)safeMalloc(kMapSize);
   virgin_map_ = (UINT8*)safeMalloc(kMapSize);
   context_map_ = (UINT8*)safeMalloc(kMapSize);
+  memset(virgin_map_, 0, kMapSize);
+}
+
+void AflTraceMap::mapShared(const std::string &path) {
+  const size_t total_size = static_cast<size_t>(kMapSize) * 2;
+  int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    allocMap();
+    setDefault();
+    shared_ = false;
+    return;
+  }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || static_cast<size_t>(st.st_size) < total_size) {
+    if (::ftruncate(fd, static_cast<off_t>(total_size)) != 0) {
+      ::close(fd);
+      allocMap();
+      setDefault();
+      shared_ = false;
+      return;
+    }
+  }
+  void *mapped = ::mmap(nullptr, total_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                        fd, 0);
+  ::close(fd);
+  if (mapped == MAP_FAILED) {
+    allocMap();
+    setDefault();
+    shared_ = false;
+    return;
+  }
+  trace_map_ = static_cast<UINT8 *>(mapped);
+  context_map_ = trace_map_ + kMapSize;
+  virgin_map_ = (UINT8 *)safeMalloc(kMapSize);
   memset(virgin_map_, 0, kMapSize);
 }
 
@@ -90,10 +129,10 @@ bool AflTraceMap::isInterestingContext(ADDRINT h, ADDRINT bits) {
 
     ADDRINT hash = XXH32_digest(&state) % (kMapSize * CHAR_BIT);
     ADDRINT idx = hash / CHAR_BIT;
-    ADDRINT mask = 1 << (hash % CHAR_BIT);
+    UINT8 mask = static_cast<UINT8>(1u << (hash % CHAR_BIT));
 
-    if ((context_map_[idx] & mask) == 0) {
-      context_map_[idx] |= mask;
+    if ((__atomic_load_n(&context_map_[idx], __ATOMIC_RELAXED) & mask) == 0) {
+      __atomic_fetch_or(&context_map_[idx], mask, __ATOMIC_RELAXED);
       interesting = true;
     }
   }
@@ -105,6 +144,8 @@ bool AflTraceMap::isInterestingContext(ADDRINT h, ADDRINT bits) {
 }
 
 void AflTraceMap::commit() {
+  if (shared_)
+    return;
   if (!path_.empty()) {
     ofstream ofs;
     ofs.open(path_, ios::binary);
@@ -116,15 +157,29 @@ void AflTraceMap::commit() {
   }
 }
 
-AflTraceMap::AflTraceMap(const std::string path)
+AflTraceMap::AflTraceMap(const std::string path, bool shared)
   : path_(path),
+    shared_(shared && !path.empty()),
     prev_loc_(0),
     visited_() {
-  allocMap();
-  if (path.empty())
-    setDefault();
-  else
-    import(path);
+  if (shared_) {
+    mapShared(path);
+  } else {
+    allocMap();
+    if (path.empty())
+      setDefault();
+    else
+      import(path);
+  }
+}
+
+void AflTraceMap::recordVisitedBranch(ADDRINT pc, bool taken) {
+  ADDRINT h = hashPc(pc, taken);
+  ADDRINT idx = getIndex(h);
+  if (virgin_map_[idx] == 0)
+    visited_.insert(h);
+  virgin_map_[idx]++;
+  prev_loc_ = h;
 }
 
 bool AflTraceMap::isInterestingBranch(ADDRINT pc, bool taken) {
@@ -135,16 +190,18 @@ bool AflTraceMap::isInterestingBranch(ADDRINT pc, bool taken) {
 
   virgin_map_[idx]++;
 
-  if ((virgin_map_[idx] | trace_map_[idx]) != trace_map_[idx]) {
+  UINT8 cur_trace = __atomic_load_n(&trace_map_[idx], __ATOMIC_RELAXED);
+  if ((virgin_map_[idx] | cur_trace) != cur_trace) {
     ADDRINT inv_h = hashPc(pc, !taken);
     ADDRINT inv_idx = getIndex(inv_h);
 
-    trace_map_[idx] |= virgin_map_[idx];
+    __atomic_fetch_or(&trace_map_[idx], virgin_map_[idx], __ATOMIC_RELAXED);
 
     // mark the inverse case, because it's already covered by current testcase
     virgin_map_[inv_idx]++;
 
-    trace_map_[inv_idx] |= virgin_map_[inv_idx];
+    __atomic_fetch_or(&trace_map_[inv_idx], virgin_map_[inv_idx],
+                      __ATOMIC_RELAXED);
     commit();
 
     virgin_map_[inv_idx]--;

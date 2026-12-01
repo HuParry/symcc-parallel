@@ -74,6 +74,8 @@ Runtime::Runtime(Module &M) {
              ptrT); // doesn't follow naming convention for historic reasons
   pushPathConstraint =
       import(M, "_sym_push_path_constraint", voidT, ptrT, int1T, intPtrType);
+  pushConcretization =
+      import(M, "_sym_push_concretization", voidT, ptrT, intPtrType);
 
   // Overflow arithmetic
   buildAddOverflow =

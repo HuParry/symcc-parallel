@@ -16,6 +16,8 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <variant>
 
@@ -32,6 +34,12 @@ struct MemoryInput {};
 struct FileInput {
   /// The name of input file.
   std::string fileName;
+};
+
+struct DepthExploration {
+  uint64_t minFlipDepth;
+  std::optional<uint64_t> maxFlipDepth;
+  std::string seedFile;
 };
 
 struct Config {
@@ -54,6 +62,27 @@ struct Config {
   /// Specifying a file name here allows us to track already covered program
   /// locations across multiple program executions.
   std::string aflCoverageMap = "";
+
+  /// Explore symbolic decisions in the input's assigned depth interval.
+  std::optional<DepthExploration> depthExploration;
+
+  /// Tag native QSYM outputs with the decision depth at which they were solved.
+  bool tagOutputDepth = false;
+
+  /// Optional full seed file used when tagging native QSYM outputs.
+  std::string depthSeedFile = "";
+
+  /// Optional shared branch bitmap used across depth workers.
+  std::string depthBitmap = "";
+
+  /// Optional per-query Z3 timeout (ms) and cumulative solving budget (ms).
+  std::optional<unsigned> solverTimeoutMs;
+  std::optional<uint64_t> solverBudgetMs;
+
+  /// Whether symbolic decision depth tracking is active.
+  bool tracksDepth() const {
+    return depthExploration.has_value() || tagOutputDepth;
+  }
 
   /// The garbage collection threshold.
   ///

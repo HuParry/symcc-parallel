@@ -1,4 +1,5 @@
 #include <set>
+#include <unordered_set>
 #include <byteswap.h>
 #include "solver.h"
 
@@ -83,14 +84,15 @@ inline bool isEqual(ExprRef e, bool taken) {
 Solver::Solver(
     const std::string input_file,
     const std::string out_dir,
-    const std::string bitmap)
+    const std::string bitmap,
+    bool shared_bitmap)
   : input_file_(input_file)
   , inputs_()
   , out_dir_(out_dir)
   , context_(*g_z3_context)
   , solver_(z3::solver(context_, "QF_BV"))
   , num_generated_(0)
-  , trace_(bitmap)
+  , trace_(bitmap, shared_bitmap)
   , last_interested_(false)
   , syncing_(false)
   , start_time_(getTimeStamp())
@@ -98,13 +100,16 @@ Solver::Solver(
   , last_pc_(0)
   , dep_forest_()
 {
-  // Set timeout for solver
-  z3::params p(context_);
-  p.set(":timeout", kSolverTimeout);
-  solver_.set(p);
+  setTimeout(kSolverTimeout);
 
   checkOutDir();
   readInput();
+}
+
+void Solver::setTimeout(unsigned timeout_ms) {
+  z3::params p(context_);
+  p.set(":timeout", timeout_ms);
+  solver_.set(p);
 }
 
 void Solver::push() {
@@ -396,9 +401,12 @@ void Solver::syncConstraints(ExprRef e) {
   for (const size_t& index : *deps)
     forest.insert(dep_forest_.find(index));
 
-  for (std::shared_ptr<DependencyTree<Expr>> tree : forest) {
-    std::vector<std::shared_ptr<Expr>> nodes = tree->getNodes();
-    for (std::shared_ptr<Expr> node : nodes) {
+  std::unordered_set<const Expr *> emitted;
+  for (const std::shared_ptr<DependencyTree<Expr>> &tree : forest) {
+    const std::vector<std::shared_ptr<Expr>> &nodes = tree->getNodes();
+    for (const std::shared_ptr<Expr> &node : nodes) {
+      if (!emitted.insert(node.get()).second)
+        continue;
       if (isRelational(node.get()))
         addToSolver(node, true);
       else {

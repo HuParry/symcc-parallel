@@ -22,6 +22,7 @@
 #include <cstring>
 #include <iostream>
 #include <set>
+#include <stdexcept>
 #include <vector>
 
 #ifndef NDEBUG
@@ -116,6 +117,8 @@ void _sym_initialize(void) {
 #endif
 
   loadConfig();
+  if (g_config.tracksDepth())
+    throw std::runtime_error{"Depth exploration requires the QSYM backend"};
   initLibcWrappers();
   std::cerr << "This is SymCC running with the simple backend" << std::endl
             << "For anything but debugging SymCC itself, you will want to use "
@@ -487,6 +490,10 @@ void _sym_push_path_constraint(Z3_ast constraint, int taken,
          "Asserting infeasible path constraint");
   Z3_dec_ref(g_context, constraint);
   Z3_dec_ref(g_context, not_constraint);
+}
+
+void _sym_push_concretization(SymExpr constraint, uintptr_t site_id) {
+  _sym_push_path_constraint(constraint, true, site_id);
 }
 
 SymExpr _sym_concat_helper(SymExpr a, SymExpr b) {

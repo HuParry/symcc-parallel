@@ -86,6 +86,46 @@ environment variables.
   instances of SymCC! The fuzzing helper uses this to remember the state of
   exploration across multiple executions of the target program.
 
+- SYMCC_TAG_OUTPUT_DEPTH=0/1 (default 0): In native QSYM mode (without depth
+  interval restrictions), count symbolic control-flow decisions and tag each
+  generated test case with its decision depth as <seq>-depth-<depth> (or
+  <seq>-depth-0-optimistic for optimistic solves; concretizations are tagged
+  with depth 0). Disables expression pruning so depth numbering matches depth
+  exploration mode, while keeping SYMCC_AFL_COVERAGE_MAP active. May be paired
+  with SYMCC_DEPTH_SEED_FILE to preload unread tail bytes of the seed. The C++
+  helper enables this for worker 0 when depth workers are active.
+
+- SYMCC_MIN_FLIP_DEPTH and SYMCC_DEPTH_SEED_FILE enable depth-based exploration
+  in the QSYM backend. The depth is a nonnegative integer. The seed file
+  supplies the original bytes, including bytes the target has yet to read. The
+  target still receives its input from stdin or SYMCC_INPUT_FILE. The solver
+  keeps all observed constraints that share dependencies with the branch (via
+  QSYM's DependencyForest + RangeSet slicing, preserving exact subtree
+  membership) and only flips decisions strictly deeper than
+  SYMCC_MIN_FLIP_DEPTH. If set, SYMCC_MAX_FLIP_DEPTH is an inclusive upper
+  bound. Decisions start at depth 1. An output takes the depth of its first
+  different decision relative to the current input. Depth mode uses exact
+  solving and disables expression pruning. When SYMCC_DEPTH_BITMAP is set,
+  depth workers share a memory-mapped branch bitmap (updating only local hit
+  counts during the prefix and atomically recording flipped suffix branches);
+  otherwise each execution uses an in-memory map. Within the interval, the
+  solver attempts the first decision, those selected by QSYM, and a
+  deterministic sample of roughly 1 in 32 remaining decisions keyed by the
+  input bytes and decision position. Generated inputs are written to
+  depth-<decision depth> under SYMCC_OUTPUT_DIR.
+  SYMCC_SOLVER_TIMEOUT_MS and SYMCC_SOLVER_BUDGET_MS optionally override the
+  per-query Z3 timeout and cumulative solving budget.
+  The C++ helper configures these settings for depth workers.
+
+- SYMCC_DECISION_TRACE (QSYM depth mode): Write symbolic decisions in execution
+  order as triples of native-endian uint64 values (most recent block/call/return site, decision site, direction).
+  Interval (0, 0] can be used to record the trace without generating test cases.
+
+- SYMCC_EDGE_COVERAGE_FILE (QSYM backend only): In a fully concrete run with
+  SYMCC_NO_SYMBOLIC_INPUT=1, create a new 65536-byte bitmap recording transitions
+  between instrumented basic blocks. The AFL helper uses afl-showmap for
+  candidate coverage.
+
 (Most people should stop reading here.)
 
 

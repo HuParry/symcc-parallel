@@ -26,12 +26,38 @@ def fake_target(args):
     root = Path(os.environ["HELPER_TEST_ROOT"])
     data = Path(args[0]).read_bytes() if args else sys.stdin.buffer.read()
     name = data.decode()
+    output = Path(os.environ["SYMCC_OUTPUT_DIR"])
+    if os.environ.get("SYMCC_MIN_FLIP_DEPTH"):
+        (output / ".symcc-depth-v6").touch()
+        assert os.environ.get("SYMCC_DEPTH_BITMAP"), "Missing shared depth bitmap"
+        (root / ("active-" + name)).write_text(str(os.getpid()))
+        if name.startswith("child-"):
+            assert os.environ["SYMCC_MIN_FLIP_DEPTH"] == "1"
+            wait_until(lambda: (root / "release-depth").exists())
+            (output / "depth-2").write_text("grand-" + name[6:])
+        elif name == "shallow-p":
+            assert os.environ["SYMCC_MIN_FLIP_DEPTH"] == "1"
+            wait_until(lambda: (root / "release-depth").exists())
+            (output / "depth-2").write_text("sub-shallow-p")
+        elif name == "sub-shallow-p":
+            assert os.environ["SYMCC_MIN_FLIP_DEPTH"] == "2"
+        elif name == "deep-p":
+            assert os.environ["SYMCC_MIN_FLIP_DEPTH"] == "3"
+        elif name == "barren-root":
+            assert os.environ["SYMCC_MIN_FLIP_DEPTH"] == "1"
+            # Emit 4 novel-less neutral candidates? No: emit 3 siblings via fanout
+            (output / "depth-2").write_bytes(b"same")
+        else:
+            assert os.environ["SYMCC_MIN_FLIP_DEPTH"] == "2"
+        return
     bitmap = Path(os.environ["SYMCC_AFL_COVERAGE_MAP"])
     marker = root / ("started-" + name)
     staging = root / ("pending-" + name)
     staging.write_text(json.dumps({
         "pid": os.getpid(), "bitmap": str(bitmap),
         "input": os.environ.get("SYMCC_INPUT_FILE"),
+        "tag_depth": os.environ.get("SYMCC_TAG_OUTPUT_DEPTH"),
+        "seed": os.environ.get("SYMCC_DEPTH_SEED_FILE"),
         "previous": bitmap.read_text() if bitmap.exists() else None,
     }))
     staging.replace(marker)
@@ -42,11 +68,27 @@ def fake_target(args):
     if args:
         assert Path(args[0]).read_bytes() == data, "Worker input was overwritten"
     bitmap.write_text(name)
-    output = Path(os.environ["SYMCC_OUTPUT_DIR"])
-    (output / "same").write_bytes(b"same")
-    (output / "unique").write_bytes(data)
-    (output / "crash").write_bytes(b"crash")
-    (output / "hang").write_bytes(b"hang")
+    tag_depth = os.environ.get("SYMCC_TAG_OUTPUT_DEPTH") == "1"
+    if tag_depth:
+        assert not os.environ.get("SYMCC_MIN_FLIP_DEPTH")
+        assert not os.environ.get("SYMCC_MAX_FLIP_DEPTH")
+        assert Path(os.environ["SYMCC_DEPTH_SEED_FILE"]).read_bytes() == data
+        (output / ".symcc-depth-v6").touch()
+        if name == "prio":
+            (output / "000000-depth-0-optimistic").write_bytes(b"zero-p")
+            (output / "000001-depth-3").write_bytes(b"deep-p")
+            (output / "000002-depth-1").write_bytes(b"shallow-p")
+            print('[STAT] SMT: {"solving_time": 100}', file=sys.stderr)
+            return
+        (output / "000000-depth-0-optimistic").write_bytes(b"same")
+        (output / "000001-depth-1").write_bytes(b"child-" + data)
+        (output / "000002-depth-2").write_bytes(b"crash")
+        (output / "000003-depth-3").write_bytes(b"hang")
+    else:
+        (output / "same").write_bytes(b"same")
+        (output / "unique").write_bytes(b"child-" + data)
+        (output / "crash").write_bytes(b"crash")
+        (output / "hang").write_bytes(b"hang")
     print('[STAT] SMT: {"solving_time": 100}', file=sys.stderr)
 
 
@@ -61,7 +103,10 @@ def fake_showmap(args):
         return 3
     if data == b"hang":
         return 1
-    if data == b"crash":
+    if data.startswith(b"crash"):
+        bitmap = bytearray(65536)
+        bitmap[sum(data)] = 1
+        Path(args[args.index("-o") + 1]).write_bytes(bitmap)
         return 2
     bitmap = bytearray(65536)
     bitmap[sum(data)] = 1
@@ -121,55 +166,82 @@ class Integration(unittest.TestCase):
     def release(self, name="release"):
         (self.root / name).touch()
 
-    def finish(self, count):
+    def finish(self, count, depth_runs=0):
         self.wait(lambda: (self.root / "helper.log").read_text().count(
             "Generated 4 test cases") == count)
+        self.wait(lambda: (self.root / "helper.log").read_text().count(
+            "Generated ") == count + depth_runs)
         self.process.send_signal(signal.SIGTERM)
         self.assertEqual(self.process.wait(timeout=5), 0)
         stats = (self.root / "symcc" / "stats").read_text()
-        self.assertIn("Successful executions: " + str(count) + "\n", stats)
+        self.assertIn("Successful executions: " + str(count + depth_runs) + "\n", stats)
         self.assertIn("Failed executions: 0\n", stats)
 
     def test_parallel_file_inputs_and_global_coverage(self):
-        for index, name in enumerate(["alpha", "beta", "gamma", "delta"]):
-            self.seed(index, name)
+        self.seed(0, "alpha")
         self.start()
-        self.wait(lambda: len(list(self.root.glob("started-*"))) == 2)
-        time.sleep(0.2)
-        self.assertEqual(len(list(self.root.glob("started-*"))), 2)
-        first = [json.loads(p.read_text()) for p in self.root.glob("started-*")]
-        self.assertEqual(len({p["bitmap"] for p in first}), 2)
-        self.assertEqual(len({p["input"] for p in first}), 2)
         self.release()
-        # Two validations must also overlap, outside the shared-state lock.
-        self.wait(lambda: len(list(self.root.glob("checked-*"))) == 2)
         self.release("release-map")
-        self.finish(4)
+        self.wait(lambda: (self.root / "active-child-alpha").exists())
+        self.seed(1, "beta")
+        self.wait(lambda: (self.root / "helper.log").read_text().count(
+            "Generated 4 test cases") == 2)
+        # The depth worker must consume its own grandchild before taking beta,
+        # and depth-0 optimistic outputs are published to queue but not re-run
+        # by depth workers. Duplicate crashes ("crash") are deduplicated.
+        self.release("release-depth")
+        self.finish(2, depth_runs=4)
+        log = (self.root / "helper.log").read_text()
+        depths = [line.split("exploring depth ")[1].split()[0]
+                  for line in log.splitlines()
+                  if "Worker 1 exploring depth " in line]
+        self.assertEqual(depths, ["1", "2", "1", "2"])
         records = [json.loads(p.read_text()) for p in self.root.glob("started-*")]
-        self.assertEqual(len(records), 4)
-        self.assertTrue(any(p["previous"] is not None for p in records))
+        self.assertEqual(len({p["bitmap"] for p in records}), 1)
+        self.assertTrue(all(p["tag_depth"] == "1" for p in records))
         queue = list((self.root / "symcc" / "queue").iterdir())
         crashes = list((self.root / "symcc" / "crashes").iterdir())
-        self.assertEqual(len(queue), 9)  # 1 common + 4 unique + 4 crashes
-        self.assertEqual(len(crashes), 4)
-        self.assertEqual(len(list((self.root / "symcc" / "hangs").iterdir())), 0)
-        self.assertEqual(sorted(int(p.name[3:9]) for p in queue), list(range(9)))
+        self.assertEqual(len(queue), 6)  # common, 2 children, 2 grandchildren, 1 unique crash
+        self.assertEqual(len(crashes), 1)
+        self.assertEqual(sorted(int(p.name[3:9]) for p in queue), list(range(6)))
         self.assertEqual(sum(p.read_bytes() == b"same" for p in queue), 1)
-        self.assertEqual({p.name[14:20] for p in crashes},
-                         {"000000", "000001", "000002", "000003"})
+        stats = (self.root / "symcc" / "stats").read_text()
+        self.assertIn("Unique crashes published: 1\n", stats)
+        self.assertIn("Duplicate crashes filtered: 1\n", stats)
 
-    def test_refill_while_another_worker_is_busy(self):
-        self.seed(0, "slow")
-        self.seed(1, "fast")
-        self.start()
-        self.wait(lambda: len(list(self.root.glob("started-*"))) == 2)
+    def test_root_queue_prefers_smallest_nonzero_depth(self):
+        self.seed(0, "prio")
+        self.start(jobs=2)
         self.release()
         self.release("release-map")
-        self.seed(2, "new")
-        self.wait(lambda: (self.root / "started-new").exists())
-        self.assertFalse((self.root / "release-slow").exists())
-        self.release("release-slow")
-        self.finish(3)
+        self.wait(lambda: (self.root / "active-shallow-p").exists())
+        self.wait(lambda: "Generated 3 test cases" in
+                  (self.root / "helper.log").read_text())
+        self.release("release-depth")
+        self.wait(lambda: (self.root / "helper.log").read_text().count(
+            "Generated ") == 4)
+        self.process.send_signal(signal.SIGTERM)
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        log = (self.root / "helper.log").read_text()
+        depths = [line.split("exploring depth ")[1].split()[0]
+                  for line in log.splitlines()
+                  if "Worker 1 exploring depth " in line]
+        # depth 1 (and its local child depth 2), then depth 3; depth 0 is
+        # published to queue for AFL but skipped by depth workers.
+        self.assertEqual(depths, ["1", "2", "3"])
+        queue = list((self.root / "symcc" / "queue").iterdir())
+        self.assertEqual(sum(p.read_bytes() == b"zero-p" for p in queue), 1)
+
+    def test_refill_while_another_worker_is_busy(self):
+        self.seed(0, "alpha")
+        self.start(jobs=3)
+        self.release()
+        self.release("release-map")
+        self.wait(lambda: (self.root / "active-child-alpha").exists())
+        self.seed(1, "beta")
+        self.wait(lambda: (self.root / "active-child-beta").exists())
+        self.release("release-depth")
+        self.finish(2, depth_runs=4)
 
     def test_idle_queue_wakes_on_close_and_rename(self):
         self.start(jobs=1)
@@ -212,11 +284,15 @@ class Integration(unittest.TestCase):
 
     def test_stop_reaps_active_targets(self):
         self.seed(0, "alpha")
-        self.seed(1, "beta")
         self.start()
-        self.wait(lambda: len(list(self.root.glob("started-*"))) == 2)
-        pids = [json.loads(p.read_text())["pid"]
-                for p in self.root.glob("started-*")]
+        self.release()
+        self.release("release-map")
+        marker = self.root / "active-child-alpha"
+        self.wait(lambda: marker.exists() and marker.read_text())
+        self.seed(1, "slow")
+        self.wait(lambda: (self.root / "started-slow").exists())
+        pids = [int(marker.read_text()), json.loads(
+            (self.root / "started-slow").read_text())["pid"]]
         self.process.send_signal(signal.SIGINT)
         self.assertEqual(self.process.wait(timeout=5), 0)
         for pid in pids:
@@ -237,13 +313,13 @@ class Integration(unittest.TestCase):
         self.assertTrue(not status.exists() or status.read_text().split()[2] == "Z")
 
     def test_worker_failure_cancels_siblings(self):
-        self.seed(0, "slow")
-        self.seed(1, "fast")
+        self.seed(0, "first")
         self.start()
-        self.wait(lambda: len(list(self.root.glob("started-*"))) == 2)
         self.release()
-        self.release("bad-showmap")
         self.release("release-map")
+        self.wait(lambda: (self.root / "active-child-first").exists())
+        self.release("bad-showmap")
+        self.seed(1, "failed")
         self.assertEqual(self.process.wait(timeout=5), 1)
         self.assertIn("Unexpected return code 3", (self.root / "helper.log").read_text())
 
